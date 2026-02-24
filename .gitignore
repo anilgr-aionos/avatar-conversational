@@ -31,3 +31,4 @@ models/*.onnx
 
 # Misc
 .DS_Store
+.env
