@@ -32,3 +32,14 @@ models/*.onnx
 # Misc
 .DS_Store
 .env
+.env
+temp/
+temp
+__pycache__/
+*.log
+muse-stream-venv/
+conversational-muse-venv/
+avatar-venv/
+results/
+models/*.pth
+models/*.pt
