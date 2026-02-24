@@ -1,0 +1,12 @@
+# Correct format (avatar as top-level key)
+bengal:                     # ← this is avatar_id = "bengal"
+  preparation: false
+  video_path: data/video/bengal.mp4
+  bbox_shift: 0
+  audio_clips:
+    welcome: data/audio/welcome.mp3
+    happy: data/audio/happy-to-assist.mp3
+    details: data/audio/details.mp3
+    new_greeting: data/audio/great-to-hear.mp3
+  avatar_name: bengal       # optional
+  fps: 18                   # optional

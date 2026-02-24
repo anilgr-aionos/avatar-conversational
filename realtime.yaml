@@ -1,0 +1,6 @@
+avator_bengal:
+  preparation: False
+  bbox_shift: 0
+  video_path: data/video/bengal.mp4
+  audio_clips:
+    audio_0: data/audio/welcome.mp3  

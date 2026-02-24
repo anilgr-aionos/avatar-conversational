@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Conversational Avatar – Experimental</title>
+  <style>
+    body {
+      margin: 0;
+      background: #111;
+      color: white;
+      font-family: Arial, sans-serif;
+      text-align: center;
+      padding: 20px;
+    }
+    h2 {
+      margin-bottom: 10px;
+    }
+    #container {
+      position: relative;
+      width: 450px;
+      height: 450px;
+      margin: 20px auto;
+      border-radius: 12px;
+      overflow: hidden;
+      background: black;
+      box-shadow: 0 4px 15px rgba(0,0,0,0.6);
+    }
+    video {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    #idle, #welcome, #live {
+      position: absolute;
+      top: 0;
+      left: 0;
+    }
+    #welcome, #live {
+      display: none;
+    }
+    .controls {
+      margin: 20px 0;
+    }
+    input {
+      width: 70%;
+      max-width: 500px;
+      padding: 12px;
+      font-size: 16px;
+      border-radius: 6px;
+      border: none;
+    }
+    button {
+      padding: 12px 24px;
+      font-size: 16px;
+      margin-left: 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      background: #0066cc;
+      color: white;
+      border: none;
+    }
+    button:hover {
+      background: #0055aa;
+    }
+    #status {
+      margin-top: 15px;
+      font-size: 14px;
+      color: #aaa;
+    }
+  </style>
+</head>
+<body>
+  <h2>Conversational Avatar – Experimental</h2>
+
+  <div id="container">
+    <!-- Idle loop (plays by default) -->
+    <video id="idle" autoplay loop muted playsinline>
+      <source src="/static/idle.mp4" type="video/mp4">
+      Your browser does not support the video tag.
+    </video>
+
+    <!-- Welcome video (plays once on button click) -->
+    <video id="welcome" playsinline>
+      <source src="/static/welcome.mp4" type="video/mp4">
+    </video>
+
+    <!-- Live generated avatar video -->
+    <video id="live" autoplay playsinline></video>
+  </div>
+
+  <div class="controls">
+    <button id="startBtn" onclick="startConversation()">Start Conversation</button>
+    <br><br>
+    <input id="textInput" type="text" placeholder="Type your message here..." />
+    <button onclick="sendMessage()">Send</button>
+  </div>
+
+  <div id="status">Ready – Click "Start Conversation" to begin</div>
+
+  <script>
+    // WebSocket connection to your backend on port 7007
+    const ws = new WebSocket("ws://" + location.hostname + ":7007/ws-avatar");
+
+    ws.onopen = () => {
+      console.log("WebSocket connected to backend");
+      document.getElementById("status").textContent = "Connected – Ready to chat";
+    };
+
+    ws.onclose = () => {
+      console.log("WebSocket disconnected");
+      document.getElementById("status").textContent = "Disconnected – Refresh page";
+    };
+
+    ws.onerror = (err) => {
+      console.error("WebSocket error:", err);
+      document.getElementById("status").textContent = "Connection error";
+    };
+
+    // Receive messages from backend
+    ws.onmessage = (event) => {
+      const msg = JSON.parse(event.data);
+      console.log("Received from server:", msg);
+
+      const statusEl = document.getElementById("status");
+
+      if (msg.status === "processing") {
+        statusEl.textContent = `Processing: "${msg.text}"`;
+      } else if (msg.status === "ready" && msg.video) {
+        const liveVideo = document.getElementById("live");
+        const idleVideo = document.getElementById("idle");
+        const welcomeVideo = document.getElementById("welcome");
+
+        welcomeVideo.style.display = "none";
+        idleVideo.style.display = "none";
+
+        liveVideo.src = msg.video + "?t=" + new Date().getTime(); // prevent cache
+        liveVideo.style.display = "block";
+
+        statusEl.textContent = "Avatar speaking...";
+
+        liveVideo.onended = () => {
+          liveVideo.style.display = "none";
+          idleVideo.style.display = "block";
+          statusEl.textContent = "Idle – Type to speak again";
+        };
+      } else if (msg.error) {
+        statusEl.textContent = "Error: " + msg.error;
+      }
+    };
+
+    // Play welcome video once, then back to idle
+    function startConversation() {
+      const idle = document.getElementById("idle");
+      const welcome = document.getElementById("welcome");
+      const live = document.getElementById("live");
+
+      idle.style.display = "none";
+      live.style.display = "none";
+
+      welcome.style.display = "block";
+      welcome.play();
+
+      welcome.onended = () => {
+        welcome.style.display = "none";
+        idle.style.display = "block";
+        document.getElementById("startBtn").style.display = "none"; // hide button after first play
+        document.getElementById("status").textContent = "Ready – Type or speak";
+      };
+    }
+
+    // Send text message to backend
+    function sendMessage() {
+      const text = document.getElementById("textInput").value.trim();
+      if (text && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ text }));
+        document.getElementById("textInput").value = "";
+        document.getElementById("status").textContent = "Sending...";
+      } else {
+        document.getElementById("status").textContent = "Please type something";
+      }
+    }
+
+    // Send on Enter key
+    document.getElementById("textInput").addEventListener("keypress", (e) => {
+      if (e.key === "Enter") {
+        sendMessage();
+      }
+    });
+  </script>
+</body>
+</html>

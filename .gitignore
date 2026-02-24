@@ -1,18 +1,33 @@
-.DS_Store
-*.log
-.idea/
-.vscode/
+# Python
+__pycache__/
 *.pyc
-.ipynb_checkpoints
-results/
-models/
-**/__pycache__/
-*.py[cod]
-*$py.class
-dataset/
-ffmpeg*
-ffmprobe*
-ffplay*
-debug
-exp_out
-.gradio
+*.pyo
+*.pyd
+
+# Venvs
+venv/
+avatar-venv/
+conversational-muse-venv/
+muse-stream-venv/
+
+# Logs & temp
+*.log
+temp/
+tmp/
+temp_*
+
+# Generated outputs
+results/*/vid_output/
+results/api_persistent/
+*.mp4
+*.wav
+*.mp3
+
+# Large models (download separately)
+models/*.pth
+models/*.pt
+models/*.bin
+models/*.onnx
+
+# Misc
+.DS_Store

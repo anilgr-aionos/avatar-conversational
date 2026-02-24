@@ -1,0 +1,6 @@
+avator_1:
+  preparation: False
+  bbox_shift: 0
+  video_path: "data/video/yongen.mp4"   # pre-trained example
+  audio_clips:
+    audio_0: "data/audio/yongen.wav"    # short clip from repo
