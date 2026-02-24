@@ -43,3 +43,28 @@ avatar-venv/
 results/
 models/*.pth
 models/*.pt
+models/
+models/
+muse-stream-venvls/
+
+# Venvs & environments
+venv/
+avatar-venv/
+conversational-muse-venv/
+muse-stream-venv/
+muse-stream-venvls/
+
+# Large generated / temp files
+results/
+temp/
+tmp/
+*.log
+*.pyc
+__pycache__/
+*.pt
+*.pth
+*.bin
+*.onnx
+
+# Misc
+.DS_Store
