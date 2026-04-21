@@ -1,5 +1,5 @@
 # api_persistent.py
-import os
+import os,subprocess
 import shutil
 import uuid
 import tempfile
@@ -9,7 +9,7 @@ import traceback
 from fastapi import Body
 import requests
 app = FastAPI(title="MuseTalk Persistent Avatar API")
-from openai import OpenAI
+#from openai import OpenAI
 import os
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -23,11 +23,13 @@ from fastapi.staticfiles import StaticFiles
 app.mount("/static", StaticFiles(directory="static"), name="static")
 load_dotenv()  # loads .env file
 
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-if not OPENAI_API_KEY:
-    raise RuntimeError("OPENAI_API_KEY not found in .env file")
+#OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+#if not OPENAI_API_KEY:
+#    raise RuntimeError("OPENAI_API_KEY not found in .env file")
 
-openai_client = OpenAI(api_key=OPENAI_API_KEY)
+#openai_client = OpenAI(api_key=OPENAI_API_KEY)
+SARVAM_API_KEY = os.getenv("SARVAM_API_KEY")
+SARVAM_TTS_URL = "https://api.sarvam.ai/text-to-speech"
 # ==================== CONFIG ====================
 CONFIG_YAML     = "short_bengal.yaml"                  # your YAML file
 AVATAR_KEY      = "short_bengal"                       # key in YAML
@@ -43,7 +45,7 @@ import scripts.realtime_inference as muse
 # ==================== STARTUP: LOAD EVERYTHING ONCE ====================
 print("=== Loading MuseTalk models ONCE at startup ===")
 muse.load_models(
-    gpu_id=1,                   # change to 1 if you want GPU 1 (after fixing visibility)
+    gpu_id=0,                   # change to 1 if you want GPU 1 (after fixing visibility)
     version="v15",
     left_cheek_width=90,
     right_cheek_width=90
@@ -54,6 +56,58 @@ print("=== Models loaded successfully ===")
 avatar = muse.get_avatar(AVATAR_KEY, CONFIG_YAML)
 print(f"=== Avatar '{AVATAR_KEY}' ready ===")
 print("=== MuseTalk Persistent Server Ready ===")
+
+#===============================TTS SRVAM=============
+def generate_sarvam_tts(text: str, output_path: str, voice="en-IN"):
+    headers = {
+        "Authorization": f"Bearer {SARVAM_API_KEY}",
+        "Content-Type": "application/json"
+    }
+
+    payload = {
+        "text": text,
+        "voice": voice,       # depends on Sarvam supported voices
+        "format": "wav"
+    }
+
+    response = requests.post(SARVAM_TTS_URL, json=payload, headers=headers)
+    print("Sarvam response size:", len(response.content))
+    if response.status_code != 200:
+        raise Exception(f"Sarvam TTS failed: {response.text}")
+
+    data = response.json()
+    if "audios" not in data or len(data["audios"]) == 0:
+        raise Exception(f"Invalid Sarvam response: {data}")
+
+    audio_base64 = data["audios"][0]
+
+    audio_bytes = base64.b64decode(audio_base64)
+
+    # Save audio file
+    with open(output_path, "wb") as f:
+        f.write(audio_bytes)
+    print("Saved real audio:", output_path)
+
+def normalize_audio(input_path: str):
+    temp_fixed = input_path.replace(".wav", "_fixed.wav")
+
+    result = subprocess.run([
+        "ffmpeg", "-y",
+        "-i", input_path,
+        "-ac", "1",
+        "-ar", "16000",
+        temp_fixed
+    ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    if result.returncode != 0:
+        print("FFMPEG FAILED:")
+        print(result.stderr.decode())
+        raise RuntimeError("Audio normalization failed")
+
+    if not os.path.exists(temp_fixed):
+        raise RuntimeError("Normalized file not created")
+
+    os.replace(temp_fixed, input_path)
 
 # ==================== ENDPOINT ====================
 from fastapi import HTTPException
@@ -170,14 +224,16 @@ async def text_to_avatar(
 
     try:
         print(f"[TEXT-AVATAR {unique_id}] Calling OpenAI TTS with voice={voice}...")
-        response = openai_client.audio.speech.create(
-            model="tts-1",           # or "tts-1-hd" if you want higher quality (slower)
-            voice=voice,             # female options: alloy, echo, fable, onyx, nova, shimmer
-            input=text,
-            response_format="wav"    # WAV is easier for MuseTalk
-        )
+       # response = openai_client.audio.speech.create(
+       #     model="tts-1",           # or "tts-1-hd" if you want higher quality (slower)
+       #     voice=voice,             # female options: alloy, echo, fable, onyx, nova, shimmer
+       #     input=text,
+       #     response_format="wav"    # WAV is easier for MuseTalk
+       # )
 
-        response.stream_to_file(temp_audio_path)
+       # response.stream_to_file(temp_audio_path)
+        generate_sarvam_tts(text, temp_audio_path)
+        normalize_audio(temp_audio_path)
         print(f"[TEXT-AVATAR {unique_id}] TTS audio saved: {temp_audio_path}")
 
     except Exception as e:
@@ -258,13 +314,15 @@ async def benchmark_avatar(payload: dict = Body(...)):
     start = time.time()
     temp_audio_path = os.path.join(TEMP_AUDIO_DIR, f"bench_{unique_id}_tts.wav")
     try:
-        response = openai_client.audio.speech.create(
-            model="tts-1",
-            voice=voice,
-            input=text,
-            response_format="wav"
-        )
-        response.stream_to_file(temp_audio_path)
+        #response = openai_client.audio.speech.create(
+        #    model="tts-1",
+        #    voice=voice,
+        #    input=text,
+        #    response_format="wav"
+        #)
+        #response.stream_to_file(temp_audio_path)
+        generate_sarvam_tts(text, temp_audio_path)
+        normalize_audio(temp_audio_path)
         timings["tts"] = time.time() - start
         print(f"[BENCH {unique_id}] TTS completed in {timings['tts']:.3f}s")
     except Exception as e:
@@ -289,8 +347,10 @@ async def benchmark_avatar(payload: dict = Body(...)):
         timings["inference"] = time.time() - start
         print(f"[BENCH {unique_id}] Inference completed in {timings['inference']:.3f}s")
     except Exception as e:
+        import traceback
         timings["inference"] = time.time() - start
         print(f"[BENCH {unique_id}] Inference failed: {e}")
+        traceback.print_exc()
         raise HTTPException(500, f"Inference failed: {str(e)}")
 
     # ── 3. FFmpeg stitching & audio add (manual measurement) ────────────────
@@ -381,13 +441,15 @@ async def ws_avatar(websocket: WebSocket):
             # Step 1: Text → TTS (OpenAI)
             temp_audio_path = os.path.join(TEMP_AUDIO_DIR, f"{unique_id}_tts.wav")
             try:
-                response = openai_client.audio.speech.create(
-                    model="tts-1",
-                    voice="nova",  # female voice - change if needed
-                    input=text,
-                    response_format="wav"
-                )
-                response.stream_to_file(temp_audio_path)
+                #response = openai_client.audio.speech.create(
+                #    model="tts-1",
+                #    voice="nova",  # female voice - change if needed
+                #    input=text,
+                #    response_format="wav"
+                #)
+                #response.stream_to_file(temp_audio_path)
+                generate_sarvam_tts(text, temp_audio_path)
+                normalize_audio(temp_audio_path)
                 print(f"[WS 7007] TTS audio saved: {temp_audio_path}")
             except Exception as e:
                 print(f"[WS 7007] TTS error: {e}")
@@ -451,7 +513,61 @@ async def get_video(filename: str):
 async def health():
     return {"status": "ok", "avatar": AVATAR_KEY, "models_loaded": True}
 
+def run_local_audio_test():
+    import time
+
+    # 👉 Give your audio file path here
+    audio_path = "/home/aionos/eega/musetalk-avatar/avatar-conversational/sample.wav"   # <-- CHANGE THIS
+
+    unique_id = "sample"
+
+    print("\n=== RUNNING LOCAL AUDIO TEST ===")
+
+    # Step 0: Check audio exists
+    if not os.path.exists(audio_path):
+        raise FileNotFoundError(f"Audio file not found: {audio_path}")
+
+    print(f"Using audio: {audio_path}")
+
+    # Step 1: Avatar inference directly
+    print("Running MuseTalk inference...")
+    start = time.time()
+
+    avatar.inference(
+        audio_path=audio_path,
+        out_vid_name=f"avatar_{unique_id}",
+        fps=25,
+        skip_save_images=False   # set True later for speed
+    )
+
+    print(f"Inference done in {time.time() - start:.2f}s")
+
+    # Step 2: Find output video
+    vid_output_dir = avatar.video_out_path
+
+    mp4_files = [f for f in os.listdir(vid_output_dir) if f.endswith(".mp4")]
+    if not mp4_files:
+        raise RuntimeError("No video generated!")
+
+    mp4_files.sort(
+        key=lambda f: os.path.getmtime(os.path.join(vid_output_dir, f)),
+        reverse=True
+    )
+
+    output_video = os.path.join(vid_output_dir, mp4_files[0])
+
+    print("\n✅ DONE!")
+    print(f"📁 Video saved at: {output_video}")
+
+    # Optional: VRAM stats
+    try:
+        import torch
+        print(f"🔥 VRAM allocated: {torch.cuda.memory_allocated() / 1024**2:.2f} MB")
+        print(f"🔥 VRAM reserved:  {torch.cuda.memory_reserved() / 1024**2:.2f} MB")
+    except:
+        pass
 
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=7007, reload=False)
+    #run_local_audio_test()

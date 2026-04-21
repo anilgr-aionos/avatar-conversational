@@ -382,7 +382,7 @@ def get_avatar(avatar_id: str, inference_config_path: str = None):
         video_path=avatar_cfg["video_path"],
         bbox_shift=avatar_cfg.get("bbox_shift", 0),
         batch_size=32,
-        preparation=False,
+        preparation=True,
         version="v15"
     )
 
