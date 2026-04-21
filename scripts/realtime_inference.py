@@ -72,7 +72,7 @@ def load_models(
     whisper = whisper.to(device=device, dtype=unet.model.dtype).eval()
     whisper.requires_grad_(False)
 
-    # FaceParsing initialization (moved here from __main__)
+    # FaceParsing initialization
     if version == "v15":
         fp = FaceParsing(
             left_cheek_width=left_cheek_width,
@@ -211,7 +211,7 @@ class Avatar:
                 continue
             x1, y1, x2, y2 = bbox
             if self.version == "v15":
-                y2 = y2 + 10  # default extra margin
+                y2 = y2 + 10
                 y2 = min(y2, frame.shape[0])
                 coord_list[idx] = [x1, y1, x2, y2]
             crop_frame = frame[y1:y2, x1:x2]
@@ -250,7 +250,7 @@ class Avatar:
             except queue.Empty:
                 continue
             bbox = self.coord_list_cycle[self.idx % (len(self.coord_list_cycle))]
-            ori_frame = copy.deepcopy(self.frame_list_cycle[self.idx % (len(self.frame_list_cycle))])
+            ori_frame = self.frame_list_cycle[self.idx % (len(self.frame_list_cycle))].copy()
             x1, y1, x2, y2 = bbox
             try:
                 res_frame = cv2.resize(res_frame.astype(np.uint8), (x2 - x1, y2 - y1))
@@ -268,7 +268,6 @@ class Avatar:
         os.makedirs(self.avatar_path + '/tmp', exist_ok=True)
         print("start inference")
 
-        # Audio processing
         start_time = time.time()
         whisper_input_features, librosa_length = audio_processor.get_audio_feature(
             audio_path, weight_dtype=unet.model.dtype
@@ -289,14 +288,12 @@ class Avatar:
         res_frame_queue = queue.Queue()
         self.idx = 0
 
-        # Start background thread for frame processing
         process_thread = threading.Thread(
             target=self.process_frames,
             args=(res_frame_queue, video_num, skip_save_images)
         )
         process_thread.start()
 
-        # Generation loop
         gen = datagen(whisper_chunks, self.input_latent_list_cycle, self.batch_size)
         start_time = time.time()
 
@@ -313,19 +310,15 @@ class Avatar:
             for res_frame in recon:
                 res_frame_queue.put(res_frame)
 
-        # Wait for processing thread to finish
         process_thread.join()
 
-        # Print timing
         generation_time = time.time() - start_time
         if skip_save_images:
             print(f'Total process time of {video_num} frames without saving images = {generation_time:.2f}s')
         else:
             print(f'Total process time of {video_num} frames including saving images = {generation_time:.2f}s')
 
-        # Save video only if not skipping images
         if out_vid_name is not None and not skip_save_images:
-            # Create temp video from frames
             cmd_img2video = (
                 f"ffmpeg -y -v warning -r {fps} -f image2 "
                 f"-i {self.avatar_path}/tmp/%08d.png "
@@ -335,7 +328,6 @@ class Avatar:
             print("[DEBUG] Running:", cmd_img2video)
             subprocess.run(cmd_img2video, shell=True, check=True, capture_output=True, text=True)
 
-            # Final output path
             output_vid = os.path.join(self.video_out_path, f"{out_vid_name}.mp4")
             print(f"[DEBUG] Saving final video to: {output_vid}")
 
@@ -346,7 +338,6 @@ class Avatar:
             print("[DEBUG] Running:", cmd_combine_audio)
             subprocess.run(cmd_combine_audio, shell=True, check=True, capture_output=True, text=True)
 
-            # Cleanup temp files
             try:
                 os.remove(f"{self.avatar_path}/temp.mp4")
                 shutil.rmtree(f"{self.avatar_path}/tmp")
@@ -358,6 +349,145 @@ class Avatar:
             print("[INFO] Skipping video saving (skip_save_images=True or no out_vid_name)")
 
         print("\n")
+
+    @torch.no_grad()
+    def inference_stream_to_callback(
+        self,
+        audio_path,
+        frame_callback,
+        fps=25,
+        batch_size=12,          # FIX #1: was 2 — increased to 12 for GPU efficiency
+                                 # (2 caused ~16x more kernel launches, stuttering every 80ms)
+        cancel_event=None        # FIX #2: NEW — threading.Event so caller can abort the thread
+    ):
+        """
+        Streaming inference: generates frames as fast as GPU allows and
+        immediately calls frame_callback(jpeg_bytes) for each frame.
+
+        KEY DESIGN DECISIONS:
+        - NO server-side time.sleep() pacing.  The old code slept between frames
+          to pace delivery at 25 fps, but sleep() has ±5-15ms OS jitter which
+          accumulates into audible lip-sync drift.  Instead we send frames as
+          fast as the GPU produces them.  The client buffers frames and uses
+          audio.currentTime as the master clock to pick the correct frame index.
+        - frame_idx is a LOCAL variable (not self.idx) so multiple concurrent
+          calls don't corrupt each other's cycle position.
+        - cancel_event: caller sets this to abort mid-stream (e.g. client disconnect).
+          Without this the thread kept running and holding the GPU after disconnect.
+
+        CALLER MUST:
+          cancel = threading.Event()
+          t = threading.Thread(target=avatar.inference_stream_to_callback,
+                               args=(audio_path, cb, 25, 12, cancel))
+          t.start()
+          # on disconnect: cancel.set()
+        """
+        print(f"[STREAM] Starting streaming inference | audio={audio_path} | fps={fps} | batch={batch_size}")
+        stream_start = time.time()
+
+        # ── 1. Audio → Whisper chunks ─────────────────────────────────────
+        t0 = time.time()
+        whisper_input_features, librosa_length = audio_processor.get_audio_feature(
+            audio_path, weight_dtype=unet.model.dtype
+        )
+        whisper_chunks = audio_processor.get_whisper_chunk(
+            whisper_input_features,
+            device,
+            unet.model.dtype,
+            whisper,
+            librosa_length,
+            fps=fps,
+            audio_padding_length_left=2,
+            audio_padding_length_right=2,
+        )
+        total_frames = len(whisper_chunks)
+        print(f"[STREAM] Audio processed in {(time.time()-t0)*1000:.1f}ms | total_frames={total_frames} "
+              f"| estimated_duration={total_frames/fps:.2f}s")
+
+        # ── 2. GPU generation loop ────────────────────────────────────────
+        gen = datagen(whisper_chunks, self.input_latent_list_cycle, batch_size)
+        frame_idx = 0          # LOCAL — not self.idx — safe for concurrent calls
+        batch_num  = 0
+        frames_sent = 0
+
+        for whisper_batch, latent_batch in gen:
+
+            # Check cancellation before every GPU batch
+            # FIX #2: without this, disconnected clients kept the GPU busy
+            if cancel_event is not None and cancel_event.is_set():
+                print(f"[STREAM] Cancelled at frame {frame_idx} (client disconnected)")
+                return
+
+            batch_t0 = time.time()
+
+            audio_feature_batch = pe(whisper_batch.to(device))
+            latent_batch = latent_batch.to(device=device, dtype=unet.model.dtype)
+            pred_latents = unet.model(
+                latent_batch, timesteps, encoder_hidden_states=audio_feature_batch
+            ).sample
+            pred_latents = pred_latents.to(device=device, dtype=vae.vae.dtype)
+            recon = vae.decode_latents(pred_latents)
+
+            batch_gpu_ms = (time.time() - batch_t0) * 1000
+            print(f"[STREAM] batch {batch_num} | GPU={batch_gpu_ms:.1f}ms | "
+                  f"frames {frame_idx}–{frame_idx + len(recon) - 1} of {total_frames}")
+
+            for res_frame in recon:
+
+                # Check cancellation per-frame too (fine-grained abort)
+                if cancel_event is not None and cancel_event.is_set():
+                    print(f"[STREAM] Cancelled mid-batch at frame {frame_idx}")
+                    return
+
+                # ── Blend frame ───────────────────────────────────────
+                blend_t0  = time.time()
+                bbox      = self.coord_list_cycle[frame_idx % len(self.coord_list_cycle)]
+                ori_frame = self.frame_list_cycle[frame_idx % len(self.frame_list_cycle)].copy()
+                x1, y1, x2, y2 = bbox
+                try:
+                    res_frame_resized = cv2.resize(res_frame.astype(np.uint8), (x2 - x1, y2 - y1))
+                except Exception as e:
+                    print(f"[STREAM] resize error at frame {frame_idx}: {e} — skipping")
+                    frame_idx += 1
+                    continue
+
+                mask          = self.mask_list_cycle[frame_idx % len(self.mask_list_cycle)]
+                mask_crop_box = self.mask_coords_list_cycle[frame_idx % len(self.mask_coords_list_cycle)]
+                combine_frame = get_image_blending(ori_frame, res_frame_resized, bbox, mask, mask_crop_box)
+                blend_ms = (time.time() - blend_t0) * 1000
+
+                # Log blend time for first frame of each batch to track performance
+                if frames_sent == 0 or frame_idx % batch_size == 0:
+                    print(f"[STREAM] frame {frame_idx} blend+encode={blend_ms:.1f}ms")
+
+                # ── Encode to JPEG ─────────────────────────────────────
+                ok, jpeg_buf = cv2.imencode('.jpg', combine_frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                if ok:
+                    # FIX #3: NO time.sleep() here.
+                    # Old code slept until (send_start + frame_idx/fps) to pace delivery.
+                    # Problem: sleep() has ±5-15ms OS jitter → accumulates to 100ms+ drift
+                    # over a 3-second sentence. Also left GPU idle during sleep.
+                    # Solution: send immediately. Client uses audio.currentTime as master
+                    # clock and picks the correct frame index — jitter-free.
+                    frame_callback(jpeg_buf.tobytes())
+                    frames_sent += 1
+
+                    # Log every 10 frames so you can see streaming is live in server logs
+                    if frames_sent % 10 == 0:
+                        elapsed = time.time() - stream_start
+                        print(f"[STREAM] ... {frames_sent}/{total_frames} frames sent "
+                              f"| elapsed={elapsed:.2f}s "
+                              f"| audio_equiv={frame_idx/fps:.2f}s")
+
+                frame_idx += 1
+            batch_num += 1
+
+        total_time = time.time() - stream_start
+        print(f"[STREAM] Done — {frames_sent} frames sent in {total_time:.2f}s "
+              f"| realtime_factor={total_frames/fps/total_time:.2f}x "
+              f"| avg_fps={frames_sent/total_time:.1f}")
+
+
 # ====================== FOR PERSISTENT API ======================
 _global_avatar_cache = {}
 
@@ -382,7 +512,7 @@ def get_avatar(avatar_id: str, inference_config_path: str = None):
         video_path=avatar_cfg["video_path"],
         bbox_shift=avatar_cfg.get("bbox_shift", 0),
         batch_size=32,
-        preparation=True,
+        preparation=bool(avatar_cfg.get("preparation", False)),
         version="v15"
     )
 
@@ -445,7 +575,6 @@ if __name__ == "__main__":
         video_path = avatar_cfg["video_path"]
 
         version = avatar_cfg.get("version", "v15")
-
         bbox_shift = avatar_cfg.get("bbox_shift", 0 if version == "v15" else None)
 
         avatar = Avatar(

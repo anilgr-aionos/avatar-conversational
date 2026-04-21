@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-  <title>Conversational Avatar – Experimental</title>
+  <title>Conversational Avatar – Streaming</title>
   <style>
     body {
       margin: 0;
@@ -13,9 +13,7 @@
       text-align: center;
       padding: 20px;
     }
-    h2 {
-      margin-bottom: 10px;
-    }
+    h2 { margin-bottom: 10px; }
     #container {
       position: relative;
       width: 450px;
@@ -26,22 +24,17 @@
       background: black;
       box-shadow: 0 4px 15px rgba(0,0,0,0.6);
     }
-    video {
+    video, canvas {
       width: 100%;
       height: 100%;
       object-fit: cover;
-    }
-    #idle, #welcome, #live {
       position: absolute;
-      top: 0;
-      left: 0;
+      top: 0; left: 0;
     }
-    #welcome, #live {
-      display: none;
-    }
-    .controls {
-      margin: 20px 0;
-    }
+    #idle    { display: block; }
+    #welcome { display: none;  }
+    #streamCanvas { display: none; }
+    .controls { margin: 20px 0; }
     input {
       width: 70%;
       max-width: 500px;
@@ -60,33 +53,23 @@
       color: white;
       border: none;
     }
-    button:hover {
-      background: #0055aa;
-    }
-    #status {
-      margin-top: 15px;
-      font-size: 14px;
-      color: #aaa;
-    }
+    button:hover { background: #0055aa; }
+    #status     { margin-top: 15px; font-size: 14px; color: #aaa; }
+    #latencyBar { margin-top: 6px;  font-size: 12px; color: #888; font-family: monospace; }
+    #debugBar   { margin-top: 4px;  font-size: 11px; color: #555; font-family: monospace; }
   </style>
 </head>
 <body>
-  <h2>Conversational Avatar – Experimental</h2>
+  <h2>Conversational Avatar – Streaming</h2>
 
   <div id="container">
-    <!-- Idle loop (plays by default) -->
     <video id="idle" autoplay loop muted playsinline>
       <source src="/static/idle.mp4" type="video/mp4">
-      Your browser does not support the video tag.
     </video>
-
-    <!-- Welcome video (plays once on button click) -->
     <video id="welcome" playsinline>
       <source src="/static/welcome.mp4" type="video/mp4">
     </video>
-
-    <!-- Live generated avatar video -->
-    <video id="live" autoplay playsinline></video>
+    <canvas id="streamCanvas" width="450" height="450"></canvas>
   </div>
 
   <div class="controls">
@@ -97,96 +80,309 @@
   </div>
 
   <div id="status">Ready – Click "Start Conversation" to begin</div>
+  <div id="latencyBar"></div>
+  <div id="debugBar"></div>
 
   <script>
-    // WebSocket connection to your backend on port 7007
-    const ws = new WebSocket("ws://" + location.hostname + ":7007/ws-avatar");
+    const WS_URL = "ws://" + location.hostname + ":7007/ws-stream-avatar";
 
-    ws.onopen = () => {
-      console.log("WebSocket connected to backend");
-      document.getElementById("status").textContent = "Connected – Ready to chat";
-    };
+    // PREBUFFER: wait for this many frames before starting playback.
+    // Must cover the first GPU batch (batch_size=12 frames).
+    // All 12 arrive together after the cold-start GPU run (~2.5s).
+    // Once playback starts, subsequent batches arrive at ~7fps which
+    // matches the server's fps=8 setting → stays in sync.
+    const PREBUFFER = 12;
 
-    ws.onclose = () => {
-      console.log("WebSocket disconnected");
-      document.getElementById("status").textContent = "Disconnected – Refresh page";
-    };
+    const canvas = document.getElementById("streamCanvas");
+    const ctx    = canvas.getContext("2d");
 
-    ws.onerror = (err) => {
-      console.error("WebSocket error:", err);
-      document.getElementById("status").textContent = "Connection error";
-    };
+    // ── Per-sentence state (reset on each sentence_start) ─────────────────
+    let frameStore   = [];   // ImageBitmap[], index == frame number
+    let audioEl      = null;
+    let isPlaying    = false;
+    let sentenceDone = false;
+    let allDone      = false;
+    let animHandle   = null;
+    let lastIdx      = -1;
 
-    // Receive messages from backend
-    ws.onmessage = (event) => {
-      const msg = JSON.parse(event.data);
-      console.log("Received from server:", msg);
+    // currentFps is set from msg.fps in sentence_start.
+    // Server sends fps=8 which matches actual GPU delivery rate (~7fps).
+    // The renderLoop uses this to map audioEl.currentTime → frame index:
+    //   targetIdx = floor(currentTime * currentFps)
+    // When fps=8: frame N plays during audio window [N/8, (N+1)/8) seconds.
+    let currentFps = 8;
 
-      const statusEl = document.getElementById("status");
+    let totalFramesExpected = 0;
 
-      if (msg.status === "processing") {
-        statusEl.textContent = `Processing: "${msg.text}"`;
-      } else if (msg.status === "ready" && msg.video) {
-        const liveVideo = document.getElementById("live");
-        const idleVideo = document.getElementById("idle");
-        const welcomeVideo = document.getElementById("welcome");
+    // ── Metrics ───────────────────────────────────────────────────────────
+    let requestStart   = null;
+    let ttffLogged     = false;
+    let framesReceived = 0;
+    let stallCount     = 0;   // how many times renderLoop held a frame
 
-        welcomeVideo.style.display = "none";
-        idleVideo.style.display = "none";
+    // ── WebSocket ─────────────────────────────────────────────────────────
+    let ws = null;
 
-        liveVideo.src = msg.video + "?t=" + new Date().getTime(); // prevent cache
-        liveVideo.style.display = "block";
+    function connectWS() {
+      ws = new WebSocket(WS_URL);
+      ws.binaryType = "blob";
+      ws.onopen  = () => setStatus("Connected – Ready to chat");
+      ws.onclose = () => { setStatus("Disconnected – reconnecting…"); setTimeout(connectWS, 2000); };
+      ws.onerror = () => setStatus("Connection error – retrying…");
 
-        statusEl.textContent = "Avatar speaking...";
+      ws.onmessage = async (event) => {
 
-        liveVideo.onended = () => {
-          liveVideo.style.display = "none";
-          idleVideo.style.display = "block";
-          statusEl.textContent = "Idle – Type to speak again";
-        };
-      } else if (msg.error) {
-        statusEl.textContent = "Error: " + msg.error;
-      }
-    };
+        // ── Binary: a JPEG frame ─────────────────────────────────────────
+        if (event.data instanceof Blob) {
+          const bm = await createImageBitmap(event.data);
+          frameStore.push(bm);
+          framesReceived++;
 
-    // Play welcome video once, then back to idle
-    function startConversation() {
-      const idle = document.getElementById("idle");
-      const welcome = document.getElementById("welcome");
-      const live = document.getElementById("live");
+          // Log first frame latency once
+          if (!ttffLogged && requestStart !== null) {
+            ttffLogged = true;
+            const ttff = Math.round(performance.now() - requestStart);
+            document.getElementById("latencyBar").textContent =
+              `Time to first frame: ${ttff} ms`;
+            console.log(`[CLIENT] First frame received after ${ttff}ms`);
+          }
 
-      idle.style.display = "none";
-      live.style.display = "none";
+          // Update debug bar every 5 frames
+          if (framesReceived % 5 === 0) {
+            updateDebugBar();
+          }
 
-      welcome.style.display = "block";
-      welcome.play();
+          // Start playback once we have PREBUFFER frames ready
+          // FIX #3: was 4 (160ms), now 12 (480ms) to survive GPU batch gaps
+          if (!isPlaying && frameStore.length >= PREBUFFER) {
+            console.log(`[CLIENT] Prebuffer reached (${PREBUFFER} frames) — starting playback`);
+            beginPlayback();
+          }
+          return;
+        }
 
-      welcome.onended = () => {
-        welcome.style.display = "none";
-        idle.style.display = "block";
-        document.getElementById("startBtn").style.display = "none"; // hide button after first play
-        document.getElementById("status").textContent = "Ready – Type or speak";
+        // ── JSON control ─────────────────────────────────────────────────
+        const msg = JSON.parse(event.data);
+        console.log("[CLIENT] JSON msg:", msg);
+
+        if (msg.status === "processing") {
+          setStatus("Thinking…");
+
+        } else if (msg.status === "sentence_start") {
+          // Clean up any previous sentence before starting new one
+          resetSentence();
+          sentenceDone = false;
+          allDone      = false;
+          framesReceived = 0;
+          stallCount   = 0;
+
+          // Use the fps the server used to generate whisper chunks.
+          // Frame N maps to audio window [N/fps, (N+1)/fps) seconds.
+          currentFps = msg.fps || 8;
+          console.log(`[CLIENT] sentence_start: idx=${msg.idx}, fps=${currentFps}, audio_url=${msg.audio_url}`);
+
+          // Pre-load the audio file.
+          audioEl = new Audio(msg.audio_url + "?t=" + Date.now());
+          audioEl.preload = "auto";
+
+          showCanvas();
+          setStatus(`Speaking… (sentence ${msg.idx + 1} of ${msg.total})`);
+
+        } else if (msg.status === "sentence_end") {
+          totalFramesExpected = msg.frames_sent;
+          sentenceDone = true;
+          console.log(`[CLIENT] sentence_end: idx=${msg.idx}, frames_sent=${msg.frames_sent}, `
+            + `frames_received=${framesReceived}, stalls=${stallCount}, fps=${currentFps}`);
+          updateDebugBar();
+
+          // FIX #3: For short sentences fewer frames than PREBUFFER may arrive.
+          // In that case we never triggered beginPlayback() above, so we
+          // start now with whatever we have.
+          if (!isPlaying && frameStore.length > 0) {
+            console.log(`[CLIENT] Short sentence — starting with ${frameStore.length} frames`);
+            beginPlayback();
+          }
+
+        } else if (msg.status === "stream_end") {
+          allDone = true;
+          setStatus("Done – Type to speak again");
+          console.log("[CLIENT] stream_end received");
+
+        } else if (msg.status === "error") {
+          setStatus("Error: " + (msg.message || "unknown"));
+          console.error("[CLIENT] Server error:", msg.message);
+          resetSentence();
+          showIdle();
+        }
       };
     }
 
-    // Send text message to backend
-    function sendMessage() {
-      const text = document.getElementById("textInput").value.trim();
-      if (text && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ text }));
-        document.getElementById("textInput").value = "";
-        document.getElementById("status").textContent = "Sending...";
+    // ── Playback ──────────────────────────────────────────────────────────
+
+    function beginPlayback() {
+      if (isPlaying || !audioEl) return;
+      isPlaying = true;
+
+      const doPlay = () => {
+        console.log(`[CLIENT] beginPlayback — audio.duration=${audioEl.duration?.toFixed(2)}s, `
+          + `frames_buffered=${frameStore.length}`);
+        audioEl.play().catch(e => console.warn("[CLIENT] audio.play() error:", e));
+        if (animHandle) cancelAnimationFrame(animHandle);
+        animHandle = requestAnimationFrame(renderLoop);
+      };
+
+      if (audioEl.readyState >= 3 /* HAVE_FUTURE_DATA */) {
+        doPlay();
       } else {
-        document.getElementById("status").textContent = "Please type something";
+        audioEl.addEventListener("canplay", doPlay, { once: true });
       }
     }
 
-    // Send on Enter key
-    document.getElementById("textInput").addEventListener("keypress", (e) => {
-      if (e.key === "Enter") {
-        sendMessage();
+    function renderLoop() {
+      if (!audioEl) return;
+
+      // ── Frame selection ─────────────────────────────────────────────────
+      // audio.currentTime is the authoritative position of what the user
+      // hears right now. Frame N was generated for audio segment at N/FPS
+      // seconds, so we draw the frame whose index matches the current time.
+      //
+      // This is why we removed server-side sleep() pacing: the server's wall
+      // clock and the browser's audio clock inevitably drift apart. By using
+      // audio.currentTime as the selector we get perfect lip sync regardless
+      // of when each frame actually arrived over the network.
+      const t         = audioEl.currentTime;
+      // targetIdx: which frame should be shown right now.
+      // Frame N covers audio window [N/currentFps, (N+1)/currentFps) seconds.
+      const targetIdx = Math.floor(t * currentFps);
+
+      if (targetIdx < frameStore.length) {
+        // Correct frame available — draw it.
+        if (targetIdx !== lastIdx) {
+          ctx.drawImage(frameStore[targetIdx], 0, 0, canvas.width, canvas.height);
+          lastIdx = targetIdx;
+          if (targetIdx % 4 === 0) updateDebugBar();
+        }
+      } else if (frameStore.length > 0) {
+        // Frame not arrived yet — hold the last received frame and let audio
+        // continue playing. Freezing video for ~140ms is imperceptible;
+        // choppy audio from repeated pause/resume is very noticeable.
+        const holdIdx = frameStore.length - 1;
+        if (holdIdx !== lastIdx) {
+          ctx.drawImage(frameStore[holdIdx], 0, 0, canvas.width, canvas.height);
+          lastIdx = holdIdx;
+          stallCount++;
+          console.warn(`[SYNC] stall #${stallCount}: need frame ${targetIdx}, `
+            + `have ${frameStore.length}, audio=${t.toFixed(3)}s`);
+          updateDebugBar();
+        }
       }
+
+      // ── End condition ────────────────────────────────────────────────────
+      // Audio has finished AND the server has confirmed all frames were sent.
+      // We check both conditions so we don't cut off the last few frames
+      // when audio ends slightly before all frames are rendered.
+      const audioEnded = audioEl.ended ||
+        (audioEl.duration > 0 && t >= audioEl.duration - 0.05);
+
+      if (audioEnded && sentenceDone) {
+        console.log(`[CLIENT] Sentence finished — audio ended at ${t.toFixed(2)}s, `
+          + `last frame drawn: ${lastIdx}`);
+        resetSentence();
+        if (allDone) {
+          showIdle();
+        }
+        // If not allDone, the next sentence_start will call showCanvas() again
+        return;
+      }
+
+      animHandle = requestAnimationFrame(renderLoop);
+    }
+
+    // ── Helpers ───────────────────────────────────────────────────────────
+
+    function resetSentence() {
+      if (animHandle) { cancelAnimationFrame(animHandle); animHandle = null; }
+      frameStore.forEach(bm => bm.close());
+      frameStore          = [];
+      isPlaying           = false;
+      sentenceDone        = false;
+      lastIdx             = -1;
+      framesReceived      = 0;
+      totalFramesExpected = 0;
+      stallCount          = 0;
+      ttffLogged          = false;
+      currentFps          = 8;
+      if (audioEl) {
+        audioEl.pause();
+        audioEl.src = "";
+        audioEl = null;
+      }
+    }
+
+    function showCanvas() {
+      document.getElementById("idle").style.display    = "none";
+      document.getElementById("welcome").style.display = "none";
+      canvas.style.display = "block";
+    }
+
+    function showIdle() {
+      canvas.style.display = "none";
+      document.getElementById("idle").style.display = "block";
+    }
+
+    function setStatus(t) {
+      document.getElementById("status").textContent = t;
+    }
+
+    function updateDebugBar() {
+      const audioPos = audioEl ? audioEl.currentTime.toFixed(2) : "—";
+      const expected = totalFramesExpected || "?";
+      const need     = audioEl ? Math.floor(audioEl.currentTime * currentFps) : "—";
+      document.getElementById("debugBar").textContent =
+        `fps=${currentFps} | frames: ${framesReceived}/${expected} recv | `
+        + `need:${need} drawn:${lastIdx} | audio:${audioPos}s | stalls:${stallCount}`;
+    }
+
+    // ── UI ────────────────────────────────────────────────────────────────
+
+    function startConversation() {
+      const idle    = document.getElementById("idle");
+      const welcome = document.getElementById("welcome");
+      idle.style.display    = "none";
+      canvas.style.display  = "none";
+      welcome.style.display = "block";
+      welcome.play();
+      welcome.onended = () => {
+        welcome.style.display = "none";
+        idle.style.display    = "block";
+        document.getElementById("startBtn").style.display = "none";
+        setStatus("Ready – Type your message and press Send or Enter");
+      };
+    }
+
+    function sendMessage() {
+      const text = document.getElementById("textInput").value.trim();
+      if (!text) { setStatus("Please type something"); return; }
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        setStatus("Not connected – please wait");
+        return;
+      }
+      resetSentence();
+      requestStart = performance.now();
+      ttffLogged   = false;
+      document.getElementById("latencyBar").textContent = "";
+      document.getElementById("debugBar").textContent   = "";
+      ws.send(JSON.stringify({ text }));
+      document.getElementById("textInput").value = "";
+      setStatus("Sending…");
+      console.log(`[CLIENT] Sent message: "${text}"`);
+    }
+
+    document.getElementById("textInput").addEventListener("keypress", e => {
+      if (e.key === "Enter") sendMessage();
     });
+
+    connectWS();
   </script>
 </body>
 </html>
